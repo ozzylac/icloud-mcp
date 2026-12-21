@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "icloud-remote-mcp"
-version = "1.1.0"
+version = "1.2.0"
 description = "Self-hosted remote MCP server giving any MCP client (Claude, ChatGPT, Cursor, VS Code…) your iCloud calendar, mail and contacts, secured with OAuth + TOTP."
 readme = "README.md"
 license = "MIT"

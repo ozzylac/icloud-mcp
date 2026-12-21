@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 import pyotp
 
 from mcp.server.auth.provider import (
+    AuthorizeError,
     RegistrationError,
     AccessToken,
     AuthorizationCode,
@@ -26,43 +27,38 @@ from mcp.server.auth.provider import (
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
+from .clients import policy
+
 ACCESS_TTL = 3600
 REFRESH_TTL = 30 * 24 * 3600
 
-# Where an MCP client may ask us to send the authorization code. Loopback addresses (any port)
-# cover desktop and CLI clients (RFC 8252); the rest covers known hosted clients and app schemes.
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
-DEFAULT_REDIRECT_HOSTS = {
-    "claude.ai", "claude.com",                 # Claude
-    "chatgpt.com", "chat.openai.com",          # ChatGPT connectors
-    "chat.mistral.ai",                         # Mistral Le Chat
-    "vscode.dev", "insiders.vscode.dev",       # VS Code
-}
-DEFAULT_REDIRECT_SCHEMES = {"cursor", "vscode", "vscode-insiders", "windsurf"}
 FORBIDDEN_SCHEMES = {"javascript", "data", "file", "vbscript", "about", "blob"}
 
 
-def _env_set(name: str) -> set[str]:
-    return {v.strip().lower() for v in os.environ.get(name, "").split(",") if v.strip()}
-
-
 def redirect_allowed(uri: str) -> bool:
-    """Is this redirect_uri acceptable? Extend with REDIRECT_HOSTS / REDIRECT_SCHEMES (comma lists,
-    `*.example.com` and `*` allowed for hosts)."""
+    """Is this redirect_uri allowed by ALLOWED_CLIENTS (+ REDIRECT_HOSTS / REDIRECT_SCHEMES)?"""
+    pol = policy()
     u = urlparse(uri)
     scheme, host = (u.scheme or "").lower(), (u.hostname or "").lower()
     if not scheme or scheme in FORBIDDEN_SCHEMES:
         return False
     if scheme == "http":
-        return host in LOCAL_HOSTS
+        return pol.local and host in LOCAL_HOSTS
     if scheme == "https":
         if not host:
             return False
-        hosts = DEFAULT_REDIRECT_HOSTS | _env_set("REDIRECT_HOSTS")
-        if "*" in hosts or host in hosts:
+        if "*" in pol.hosts or host in pol.hosts:
             return True
-        return any(h.startswith("*.") and host.endswith(h[1:]) for h in hosts)
-    return scheme in (DEFAULT_REDIRECT_SCHEMES | _env_set("REDIRECT_SCHEMES"))
+        return any(h.startswith("*.") and host.endswith(h[1:]) for h in pol.hosts)
+    return scheme in pol.schemes
+
+
+def client_allowed(client: dict | OAuthClientInformationFull | None) -> bool:
+    if client is None:
+        return False
+    uris = client.get("redirect_uris") if isinstance(client, dict) else client.redirect_uris
+    return bool(uris) and all(redirect_allowed(str(u)) for u in uris)
 
 
 def redirect_label(uri: str) -> str:
@@ -186,7 +182,8 @@ class FileOAuthProvider:
                 log.warning("registration refused for redirect_uri %s", uri)
                 raise RegistrationError(
                     "invalid_redirect_uri",
-                    "redirect_uri not allowed; the server owner can allow it with REDIRECT_HOSTS or REDIRECT_SCHEMES",
+                    "this app is not allowed on this server; its owner can allow it with ALLOWED_CLIENTS "
+                    "(or REDIRECT_HOSTS / REDIRECT_SCHEMES)",
                 )
         if len(self.data["clients"]) >= 50:
             raise RegistrationError("invalid_client_metadata", "too many registered clients")
@@ -196,6 +193,9 @@ class FileOAuthProvider:
 
     # --- authorization: sign-in page ---
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
+        if not redirect_allowed(str(params.redirect_uri)):
+            log.warning("authorization refused for %s: app no longer allowed", params.redirect_uri)
+            raise AuthorizeError("unauthorized_client", "this app is not allowed on this server")
         now = time.time()
         self.pending = {k: v for k, v in self.pending.items() if v[0] > now}
         req = secrets.token_urlsafe(24)
@@ -318,6 +318,9 @@ input{{border:1px solid #ccc}}button{{background:#111;color:#fff;border:0;cursor
         r = self.data["refresh"].get(_h(refresh_token))
         if not r or r["client_id"] != client.client_id or r["expires_at"] < time.time():
             return None
+        if not client_allowed(client):
+            log.warning("refresh refused for client %s: app no longer allowed", client.client_id)
+            return None
         return RefreshToken.model_validate({**r, "token": refresh_token})
 
     async def exchange_refresh_token(self, client, refresh_token: RefreshToken, scopes: list[str]) -> OAuthToken:
@@ -338,6 +341,8 @@ input{{border:1px solid #ccc}}button{{background:#111;color:#fff;border:0;cursor
             return AccessToken(token=token, client_id=f"token:{st.get('name', '?')}", scopes=[], subject="owner")
         a = self.data["access"].get(h)
         if not a or a["expires_at"] < time.time():
+            return None
+        if not client_allowed(self.data["clients"].get(a["client_id"])):
             return None
         return AccessToken(
             token=token,

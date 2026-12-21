@@ -34,6 +34,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
+from .clients import policy
 from .config import load_env, require
 from .oauth_store import FileOAuthProvider
 
@@ -875,20 +876,10 @@ def _background():
             log.warning("background refresh failed: %s", e)
 
 
-DEFAULT_ORIGINS = [
-    "https://claude.ai", "https://claude.com",
-    "https://chatgpt.com", "https://chat.openai.com",
-    "https://chat.mistral.ai",
-    "https://vscode.dev", "https://insiders.vscode.dev",
-    "http://localhost:*", "http://127.0.0.1:*",
-]
-
-
 def _origins() -> list[str]:
-    """Browser origins allowed to call the server (CORS + Origin check). ALLOWED_ORIGINS adds more; `*` allows all.
-    Every MCP request still needs a valid bearer token, so this is defence in depth, not the access control."""
-    extra = [o.strip().rstrip("/") for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
-    return DEFAULT_ORIGINS + [BASE_URL] + extra
+    """Browser origins allowed to call the server (CORS + Origin check), from ALLOWED_CLIENTS and ALLOWED_ORIGINS
+    (`*` allows all). Every MCP request still needs a valid bearer token: this is defence in depth."""
+    return sorted(policy().origins | {BASE_URL})
 
 
 def build_app():

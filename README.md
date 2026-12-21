@@ -39,7 +39,7 @@ Typical latencies measured from a small cloud VM: listing six weeks of events �
 An app-specific password opens your whole iCloud, so the server is locked down:
 
 - **Two-factor login** on the OAuth authorization page: a password (stored as a scrypt hash) and a TOTP code (a code that was already used is refused). Logins lock for 15 minutes after 5 failures, on top of nginx rate limiting.
-- **Restricted dynamic client registration (DCR)**: authorization codes are only sent to loopback addresses and known MCP clients (see [Allowing another client](#allowing-another-client)); the sign-in page shows the destination.
+- **You choose which apps may connect** (`ALLOWED_CLIENTS`: Claude only, Gemini only, both, or a custom list, see [Choosing which apps may connect](#choosing-which-apps-may-connect)); authorization codes are only sent there, and the sign-in page shows the destination.
 - **Short-lived, hashed tokens**: access tokens last 1 hour, refresh tokens 30 days and rotate on each use. Optional static tokens for clients without OAuth are revocable. Only SHA-256 hashes are stored on disk.
 - **Sandboxed systemd service**: dedicated user, `ProtectSystem=strict`, system call filtering, no capabilities (`systemd-analyze security` score: 1.2). It listens on `127.0.0.1` only. The Docker image runs as a non-root user.
 - **Secrets kept out of the code**: they live in an env file with mode 600 (`/etc/icloud-mcp/env` with systemd, `/data/env` with Docker) and are entered through an interactive `setup` command.
@@ -115,6 +115,7 @@ Run `setup` in your own terminal, so the secrets never pass through any tool or 
 | `STATE_DIR` | Where the env file and the session store live (default `/var/lib/icloud-mcp`) |
 | `ENV_FILE` | Env file to read (default `$STATE_DIR/env`) |
 | `HOST`, `PORT` | Listen address (default `127.0.0.1:8765`) |
+| `ALLOWED_CLIENTS` | Apps allowed to sign in, e.g. `claude` or `claude,chatgpt` (default `all`) |
 | `TZ_NAME` | Time zone (default `Europe/Paris`) |
 
 ## Connecting
@@ -148,15 +149,38 @@ Then configure the client with the header `Authorization: Bearer icm_…`, for e
 
 A static token does not expire and skips the password + TOTP sign-in, so treat it like a password: one per client, and remove it when you stop using that client. Only its SHA-256 hash is stored (`$STATE_DIR/tokens.json`). With Docker, run the same commands through `docker exec icloud-mcp icloud-remote-mcp token …`.
 
-### Allowing another client
+### Choosing which apps may connect
 
-The OAuth sign-in only sends authorization codes to known places: loopback addresses on any port (desktop and CLI apps), `claude.ai`, `claude.com`, `chatgpt.com`, `chat.openai.com`, `chat.mistral.ai`, `vscode.dev`, and the app schemes `cursor://`, `vscode://`, `vscode-insiders://`, `windsurf://`. If a client is refused at registration (the log says `registration refused for redirect_uri …`), allow it in the env file:
+`setup` asks which apps may sign in and stores the answer as `ALLOWED_CLIENTS`, a comma list of presets:
+
+| Preset | Allows |
+|---|---|
+| `claude` | claude.ai, Claude apps and Claude Code |
+| `claude-web` | claude.ai and Claude apps only, without local apps |
+| `chatgpt` | ChatGPT connectors |
+| `gemini` | Gemini CLI |
+| `mistral` | Mistral Le Chat |
+| `cursor` | Cursor |
+| `vscode` | VS Code / GitHub Copilot (desktop and vscode.dev) |
+| `windsurf` | Windsurf |
+| `local` | any app on a computer: Claude Code, Gemini CLI, Codex, LM Studio, MCP Inspector… |
+| `all` | every preset above (the default when `ALLOWED_CLIENTS` is not set) |
+
+Examples: `ALLOWED_CLIENTS=claude` (Claude only), `ALLOWED_CLIENTS=gemini`, `ALLOWED_CLIENTS=claude,chatgpt`.
+
+Apps running on your own computer all receive the sign-in result on a loopback address (`http://localhost:<port>`), so the server cannot tell them apart: `claude`, `gemini`, `vscode`, `windsurf` and `local` all let local apps in. Use `claude-web` to keep only the hosted Claude apps.
+
+The setting is checked on every sign-in, token refresh and request: removing an app from the list cuts its access at once, even if it was already connected. Restart the server after changing it.
+
+For an app with no preset, add where its sign-in should be sent (the log says `registration refused for redirect_uri …` when it tries):
 
 | Variable | Example |
 |---|---|
 | `REDIRECT_HOSTS` | `app.example.com,*.example.org` (`*` allows any HTTPS host) |
 | `REDIRECT_SCHEMES` | `zed,myapp` |
 | `ALLOWED_ORIGINS` | `https://app.example.com` for browser-based clients (`*` allows any origin) |
+
+Static tokens (`icloud-remote-mcp token add`) are not limited by these settings: you create each one yourself, for a client you choose.
 
 The sign-in page always shows where access will be sent, so check it before you type your password and code.
 

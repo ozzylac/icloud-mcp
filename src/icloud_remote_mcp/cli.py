@@ -68,6 +68,19 @@ def cmd_setup(args) -> None:
     while not base_url.startswith("https://"):
         base_url = ask("Public server URL, https (e.g. https://mcp.example.com)", "BASE_URL").rstrip("/")
 
+    from .clients import PRESETS, parse_names
+
+    print("\nApps allowed to connect (comma list, or `all`):")
+    for name, preset in PRESETS.items():
+        print(f"  {name:<11} {preset['about']}")
+    while True:
+        allowed = ask("Allowed apps", "ALLOWED_CLIENTS") or "claude"
+        known, unknown = parse_names(allowed)
+        if known and not unknown:
+            break
+        print(f"Unknown: {', '.join(unknown) or allowed}")
+    allowed = ",".join(known)
+
     pw_hash = old.get("LOGIN_PASSWORD_HASH", "")
     if not pw_hash or input("Change the sign-in password? (y/N): ").lower() == "y":
         while True:
@@ -94,9 +107,12 @@ def cmd_setup(args) -> None:
         "LOGIN_PASSWORD_HASH": pw_hash,
         "TOTP_SECRET": totp,
         "BASE_URL": base_url,
+        "ALLOWED_CLIENTS": allowed,
         "STATE_DIR": old.get("STATE_DIR") or state_dir(),
         "TZ_NAME": old.get("TZ_NAME") or os.environ.get("TZ_NAME", "Europe/Paris"),
     }
+    for key, value in old.items():  # keep settings added by hand (REDIRECT_HOSTS, ALLOWED_ORIGINS, PORT…)
+        values.setdefault(key, value)
     if new_totp:
         uri = pyotp.TOTP(totp).provisioning_uri(name="icloud-mcp", issuer_name="iCloud MCP")
         print("\nScan this QR code with your authenticator app (Google Authenticator, Authy, Apple Passwords…):\n")
