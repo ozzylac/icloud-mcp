@@ -28,8 +28,55 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
 ACCESS_TTL = 3600
 REFRESH_TTL = 30 * 24 * 3600
-ALLOWED_REDIRECT_HOSTS = {"claude.ai", "claude.com"}
-LOCAL_HOSTS = {"localhost", "127.0.0.1"}
+
+# Where an MCP client may ask us to send the authorization code. Loopback addresses (any port)
+# cover desktop and CLI clients (RFC 8252); the rest covers known hosted clients and app schemes.
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+DEFAULT_REDIRECT_HOSTS = {
+    "claude.ai", "claude.com",                 # Claude
+    "chatgpt.com", "chat.openai.com",          # ChatGPT connectors
+    "chat.mistral.ai",                         # Mistral Le Chat
+    "vscode.dev", "insiders.vscode.dev",       # VS Code
+}
+DEFAULT_REDIRECT_SCHEMES = {"cursor", "vscode", "vscode-insiders", "windsurf"}
+FORBIDDEN_SCHEMES = {"javascript", "data", "file", "vbscript", "about", "blob"}
+
+
+def _env_set(name: str) -> set[str]:
+    return {v.strip().lower() for v in os.environ.get(name, "").split(",") if v.strip()}
+
+
+def redirect_allowed(uri: str) -> bool:
+    """Is this redirect_uri acceptable? Extend with REDIRECT_HOSTS / REDIRECT_SCHEMES (comma lists,
+    `*.example.com` and `*` allowed for hosts)."""
+    u = urlparse(uri)
+    scheme, host = (u.scheme or "").lower(), (u.hostname or "").lower()
+    if not scheme or scheme in FORBIDDEN_SCHEMES:
+        return False
+    if scheme == "http":
+        return host in LOCAL_HOSTS
+    if scheme == "https":
+        if not host:
+            return False
+        hosts = DEFAULT_REDIRECT_HOSTS | _env_set("REDIRECT_HOSTS")
+        if "*" in hosts or host in hosts:
+            return True
+        return any(h.startswith("*.") and host.endswith(h[1:]) for h in hosts)
+    return scheme in (DEFAULT_REDIRECT_SCHEMES | _env_set("REDIRECT_SCHEMES"))
+
+
+def redirect_label(uri: str) -> str:
+    u = urlparse(uri)
+    if u.scheme in ("http", "https"):
+        return "this computer (local app)" if (u.hostname or "") in LOCAL_HOSTS else (u.hostname or uri)
+    return f"{u.scheme}:// app"
+
+
+def _form_action_source(uri: str) -> str:
+    u = urlparse(uri)
+    if u.scheme in ("http", "https"):
+        return f"{u.scheme}://{u.netloc}"
+    return f"{u.scheme}:"
 MAX_FAILURES = 5
 LOCKOUT = 900
 CODE_TTL = 300
@@ -78,6 +125,24 @@ class FileOAuthProvider:
     def _empty():
         return {"clients": {}, "codes": {}, "access": {}, "refresh": {}, "failures": []}
 
+    def _static_tokens(self) -> dict:
+        """Long-lived tokens made with `icloud-remote-mcp token add`, for clients without OAuth."""
+        path = os.path.join(os.path.dirname(self.path), "tokens.json")
+        try:
+            mtime = os.stat(path).st_mtime_ns
+        except FileNotFoundError:
+            self._static = ({}, None)
+            return {}
+        cached = getattr(self, "_static", ({}, None))
+        if cached[1] != mtime:
+            try:
+                with open(path) as f:
+                    cached = (json.load(f), mtime)
+            except (OSError, ValueError):
+                cached = ({}, mtime)
+            self._static = cached
+        return cached[0]
+
     def _reload_if_changed(self):
         """Pick up changes made outside the server, such as `revoke`, without a restart."""
         try:
@@ -117,12 +182,12 @@ class FileOAuthProvider:
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         for uri in client_info.redirect_uris or []:
-            u = urlparse(str(uri))
-            ok = (u.scheme == "https" and u.hostname in ALLOWED_REDIRECT_HOSTS) or (
-                u.scheme == "http" and u.hostname in LOCAL_HOSTS
-            )
-            if not ok:
-                raise RegistrationError("invalid_redirect_uri", "redirect_uri not allowed")
+            if not redirect_allowed(str(uri)):
+                log.warning("registration refused for redirect_uri %s", uri)
+                raise RegistrationError(
+                    "invalid_redirect_uri",
+                    "redirect_uri not allowed; the server owner can allow it with REDIRECT_HOSTS or REDIRECT_SCHEMES",
+                )
         if len(self.data["clients"]) >= 50:
             raise RegistrationError("invalid_client_metadata", "too many registered clients")
         with self.lock:
@@ -137,16 +202,19 @@ class FileOAuthProvider:
         self.pending[req] = (now + PENDING_TTL, client.client_id, params)
         return f"{self.base_url}/login?{urlencode({'req': req})}"
 
-    def _login_page(self, req: str, client_name: str, error: str = "") -> HTMLResponse:
+    def _login_page(self, req: str, client_name: str, redirect_uri: str, error: str = "") -> HTMLResponse:
         err = f'<p class="err">{html.escape(error)}</p>' if error else ""
+        dest = html.escape(redirect_label(redirect_uri))
         body = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>iCloud MCP sign-in</title>
 <style>body{{font-family:system-ui,sans-serif;background:#f4f4f5;display:grid;place-items:center;min-height:100vh;margin:0}}
 form{{background:#fff;padding:2rem;border-radius:12px;box-shadow:0 2px 12px #0001;width:min(340px,90vw)}}
 h1{{font-size:1.2rem;margin:0 0 .5rem}}p{{color:#555;font-size:.9rem}}input,button{{width:100%;box-sizing:border-box;padding:.7rem;font-size:1rem;margin-top:.6rem;border-radius:8px}}
-input{{border:1px solid #ccc}}button{{background:#111;color:#fff;border:0;cursor:pointer}}.err{{color:#b91c1c}}</style></head>
+input{{border:1px solid #ccc}}button{{background:#111;color:#fff;border:0;cursor:pointer}}.err{{color:#b91c1c}}
+.dest{{background:#f4f4f5;padding:.5rem .7rem;border-radius:8px;word-break:break-all}}</style></head>
 <body><form method="post" action="/login"><h1>Access to your iCloud</h1>
-<p><b>{html.escape(client_name)}</b> wants to access your calendar, mail, contacts and reminders.</p>{err}
+<p><b>{html.escape(client_name)}</b> wants to access your calendar, mail, contacts and reminders.</p>
+<p class="dest">Access will be sent to: <b>{dest}</b></p>{err}
 <input type="hidden" name="req" value="{html.escape(req)}">
 <input type="password" name="password" placeholder="Password" autocomplete="current-password" autofocus required>
 <input name="otp" placeholder="6-digit code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{{6}}" required>
@@ -154,7 +222,8 @@ input{{border:1px solid #ccc}}button{{background:#111;color:#fff;border:0;cursor
         return HTMLResponse(body, headers={
             "X-Frame-Options": "DENY",
             "Cache-Control": "no-store",
-            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' http://localhost:* http://127.0.0.1:* https://claude.ai https://claude.com; frame-ancestors 'none'",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
+            f"form-action 'self' {_form_action_source(redirect_uri)}; frame-ancestors 'none'",
             "Referrer-Policy": "no-referrer",
         })
 
@@ -163,15 +232,15 @@ input{{border:1px solid #ccc}}button{{background:#111;color:#fff;border:0;cursor
             req = request.query_params.get("req", "")
             p = self.pending.get(req)
             if not p:
-                return HTMLResponse("Request expired, start the sign-in again from Claude.", 400)
+                return HTMLResponse("Request expired, start the sign-in again from your app.", 400)
             client = self.data["clients"].get(p[1], {})
-            return self._login_page(req, client.get("client_name") or "Claude")
+            return self._login_page(req, client.get("client_name") or "An MCP client", str(p[2].redirect_uri))
 
         form = await request.form()
         req = str(form.get("req", ""))
         p = self.pending.get(req)
         if not p or p[0] < time.time():
-            return HTMLResponse("Request expired, start the sign-in again from Claude.", 400)
+            return HTMLResponse("Request expired, start the sign-in again from your app.", 400)
         now = time.time()
         with self.lock:
             self.data["failures"] = [t for t in self.data["failures"] if t > now - LOCKOUT]
@@ -186,7 +255,9 @@ input{{border:1px solid #ccc}}button{{background:#111;color:#fff;border:0;cursor
                 self.data["failures"].append(now)
                 self._save()
             log.warning("login refused from %s", request.headers.get("x-real-ip"))
-            return self._login_page(req, client.get("client_name") or "Claude", "Wrong password or code.")
+            return self._login_page(
+                req, client.get("client_name") or "An MCP client", str(p[2].redirect_uri), "Wrong password or code."
+            )
         self.last_totp = otp
         log.warning("login accepted for client %s from %s", p[1], request.headers.get("x-real-ip"))
         del self.pending[req]
@@ -261,7 +332,11 @@ input{{border:1px solid #ccc}}button{{background:#111;color:#fff;border:0;cursor
     async def load_access_token(self, token: str):
         with self.lock:
             self._reload_if_changed()
-        a = self.data["access"].get(_h(token))
+        h = _h(token)
+        st = self._static_tokens().get(h)
+        if st:
+            return AccessToken(token=token, client_id=f"token:{st.get('name', '?')}", scopes=[], subject="owner")
+        a = self.data["access"].get(h)
         if not a or a["expires_at"] < time.time():
             return None
         return AccessToken(

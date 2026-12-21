@@ -1,3 +1,3 @@
-"""Self-hosted iCloud MCP server: calendar, reminders, mail and contacts for Claude."""
+"""Self-hosted iCloud MCP server: calendar, reminders, mail and contacts for any MCP client."""
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

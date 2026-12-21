@@ -4,7 +4,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/icloud-remote-mcp)](https://pypi.org/project/icloud-remote-mcp/) [![Docker](https://img.shields.io/badge/docker-ghcr.io%2Fozzylac%2Ficloud--mcp-blue)](https://github.com/ozzylac/icloud-mcp/pkgs/container/icloud-mcp)
 
-A remote [MCP](https://modelcontextprotocol.io) server that gives Claude (claude.ai, the mobile app, Claude Code) access to your **iCloud calendar, mail and contacts** using a single Apple [app-specific password](https://support.apple.com/en-us/102654).
+A remote [MCP](https://modelcontextprotocol.io) server that gives any MCP client (Claude, ChatGPT, Cursor, VS Code, Gemini CLI, LM Studio…) access to your **iCloud calendar, mail and contacts** using a single Apple [app-specific password](https://support.apple.com/en-us/102654).
 
 It runs on your own server behind nginx over HTTPS and protects itself with its own OAuth login (password + 6-digit code).
 
@@ -39,15 +39,15 @@ Typical latencies measured from a small cloud VM: listing six weeks of events �
 An app-specific password opens your whole iCloud, so the server is locked down:
 
 - **Two-factor login** on the OAuth authorization page: a password (stored as a scrypt hash) and a TOTP code (a code that was already used is refused). Logins lock for 15 minutes after 5 failures, on top of nginx rate limiting.
-- **Restricted dynamic client registration (DCR)**: only the redirect URIs `https://claude.ai`, `https://claude.com` and `http://localhost` (Claude Code) are accepted.
-- **Short-lived, hashed tokens**: access tokens last 1 hour, refresh tokens 30 days and rotate on each use. Only their SHA-256 hash is stored on disk.
+- **Restricted dynamic client registration (DCR)**: authorization codes are only sent to loopback addresses and known MCP clients (see [Allowing another client](#allowing-another-client)); the sign-in page shows the destination.
+- **Short-lived, hashed tokens**: access tokens last 1 hour, refresh tokens 30 days and rotate on each use. Optional static tokens for clients without OAuth are revocable. Only SHA-256 hashes are stored on disk.
 - **Sandboxed systemd service**: dedicated user, `ProtectSystem=strict`, system call filtering, no capabilities (`systemd-analyze security` score: 1.2). It listens on `127.0.0.1` only. The Docker image runs as a non-root user.
 - **Secrets kept out of the code**: they live in an env file with mode 600 (`/etc/icloud-mcp/env` with systemd, `/data/env` with Docker) and are entered through an interactive `setup` command.
 - **MCP annotations**: sending, moving and deleting are marked destructive, so the client asks for confirmation.
 - **Mail content flagged as untrusted** to Claude, against prompt injection.
 - **Audit log** of every login and every write in `journalctl -u icloud-mcp`.
 
-Tip: in claude.ai, keep `send_mail`, `move_mail`, `update_event` and `delete_event` on "Ask every time".
+Tip: in your client, keep `send_mail`, `move_mail`, `update_event` and `delete_event` on "ask before running" (claude.ai: "Ask every time").
 
 ## Installation
 
@@ -119,14 +119,52 @@ Run `setup` in your own terminal, so the secrets never pass through any tool or 
 
 ## Connecting
 
-- **claude.ai**: Settings → Connectors → Add custom connector → `https://your-domain/mcp`. OAuth and DCR are detected automatically.
-- **Claude Code**: `claude mcp add --transport http -s user icloud https://your-domain/mcp`, then `/mcp` → Authenticate.
+The server speaks standard MCP over Streamable HTTP at `https://your-domain/mcp`. Clients that support MCP OAuth find the sign-in page on their own through dynamic client registration; the others use a static token.
+
+| Client | How to connect |
+|---|---|
+| **claude.ai / Claude apps** | Settings → Connectors → Add custom connector → `https://your-domain/mcp` |
+| **Claude Code** | `claude mcp add --transport http -s user icloud https://your-domain/mcp`, then `/mcp` → Authenticate |
+| **ChatGPT** | Settings → Apps & Connectors → developer mode → Create → URL `https://your-domain/mcp`, authentication OAuth |
+| **Cursor** | `~/.cursor/mcp.json`: `{"mcpServers": {"icloud": {"url": "https://your-domain/mcp"}}}` |
+| **VS Code (Copilot)** | `.vscode/mcp.json`: `{"servers": {"icloud": {"type": "http", "url": "https://your-domain/mcp"}}}` |
+| **Gemini CLI** | `~/.gemini/settings.json`: `{"mcpServers": {"icloud": {"httpUrl": "https://your-domain/mcp"}}}` |
+| **Clients without OAuth** (LM Studio, n8n, scripts, custom agents) | create a token and send it as `Authorization: Bearer <token>` (see below) |
+| **stdio-only clients** | bridge with [mcp-remote](https://www.npmjs.com/package/mcp-remote): `npx mcp-remote https://your-domain/mcp` |
+
+### Static tokens (clients without OAuth)
+
+```bash
+icloud-remote-mcp token add lm-studio     # prints the token once
+icloud-remote-mcp token list
+icloud-remote-mcp token remove lm-studio
+```
+
+Then configure the client with the header `Authorization: Bearer icm_…`, for example:
+
+```json
+{"mcpServers": {"icloud": {"url": "https://your-domain/mcp", "headers": {"Authorization": "Bearer icm_..."}}}}
+```
+
+A static token does not expire and skips the password + TOTP sign-in, so treat it like a password: one per client, and remove it when you stop using that client. Only its SHA-256 hash is stored (`$STATE_DIR/tokens.json`). With Docker, run the same commands through `docker exec icloud-mcp icloud-remote-mcp token …`.
+
+### Allowing another client
+
+The OAuth sign-in only sends authorization codes to known places: loopback addresses on any port (desktop and CLI apps), `claude.ai`, `claude.com`, `chatgpt.com`, `chat.openai.com`, `chat.mistral.ai`, `vscode.dev`, and the app schemes `cursor://`, `vscode://`, `vscode-insiders://`, `windsurf://`. If a client is refused at registration (the log says `registration refused for redirect_uri …`), allow it in the env file:
+
+| Variable | Example |
+|---|---|
+| `REDIRECT_HOSTS` | `app.example.com,*.example.org` (`*` allows any HTTPS host) |
+| `REDIRECT_SCHEMES` | `zed,myapp` |
+| `ALLOWED_ORIGINS` | `https://app.example.com` for browser-based clients (`*` allows any origin) |
+
+The sign-in page always shows where access will be sent, so check it before you type your password and code.
 
 ## Management
 
 ```bash
 icloud-remote-mcp setup     # change credentials, sign-in password or TOTP
-icloud-remote-mcp revoke    # sign out every client, immediately (no restart needed)
+icloud-remote-mcp revoke    # sign out every client and delete static tokens, immediately (no restart needed)
 journalctl -u icloud-mcp    # audit log (systemd); docker logs icloud-mcp with Docker
 ```
 

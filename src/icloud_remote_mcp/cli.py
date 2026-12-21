@@ -119,7 +119,62 @@ def cmd_setup(args) -> None:
 def cmd_revoke(args) -> None:
     directory = args.state_dir or state_dir()
     _clear_sessions(directory)
-    print("Every session is revoked. You will need to sign in again from Claude.")
+    tokens = os.path.join(directory, "tokens.json")
+    if os.path.exists(tokens):
+        with open(tokens, "w", encoding="utf-8") as f:
+            json.dump({}, f)
+    print("Every session and static token is revoked. Sign in again from your app.")
+
+
+def _tokens_path(args) -> str:
+    return os.path.join(args.state_dir or state_dir(), "tokens.json")
+
+
+def _load_tokens(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def _save_tokens(path: str, tokens: dict) -> None:
+    if os.path.exists(path):
+        with open(path, "w", encoding="utf-8") as f:  # in place: keeps the file's owner
+            json.dump(tokens, f)
+    else:
+        _write_private(path, json.dumps(tokens))
+
+
+def cmd_token(args) -> None:
+    import hashlib
+    import secrets
+    import time
+
+    path = _tokens_path(args)
+    tokens = _load_tokens(path)
+    if args.action == "list":
+        if not tokens:
+            print("No static tokens.")
+        for t in tokens.values():
+            print(f"{t['name']}\tcreated {time.strftime('%Y-%m-%d %H:%M', time.localtime(t['created']))}")
+        return
+    if not args.name:
+        sys.exit("A token name is required.")
+    if args.action == "add":
+        if any(t["name"] == args.name for t in tokens.values()):
+            sys.exit(f"A token named {args.name!r} already exists.")
+        value = "icm_" + secrets.token_urlsafe(32)
+        tokens[hashlib.sha256(value.encode()).hexdigest()] = {"name": args.name, "created": int(time.time())}
+        _save_tokens(path, tokens)
+        print(f"Token {args.name!r} created. It is shown only once; keep it like a password:\n\n  {value}\n")
+        print("Send it as the header:  Authorization: Bearer <token>")
+    elif args.action == "remove":
+        kept = {h: t for h, t in tokens.items() if t["name"] != args.name}
+        if len(kept) == len(tokens):
+            sys.exit(f"No token named {args.name!r}.")
+        _save_tokens(path, kept)
+        print(f"Token {args.name!r} removed.")
 
 
 def cmd_serve(args) -> None:
@@ -143,6 +198,12 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("revoke", aliases=["revoquer"], help="sign out every client, immediately")
     p.add_argument("--state-dir", help="state directory (default: $STATE_DIR)")
     p.set_defaults(func=cmd_revoke)
+
+    p = sub.add_parser("token", help="static bearer tokens for MCP clients without OAuth")
+    p.add_argument("action", choices=["add", "list", "remove"])
+    p.add_argument("name", nargs="?", help="a label such as lm-studio")
+    p.add_argument("--state-dir", help="state directory (default: $STATE_DIR)")
+    p.set_defaults(func=cmd_token)
 
     args = parser.parse_args(argv)
     (getattr(args, "func", None) or cmd_serve)(args)
