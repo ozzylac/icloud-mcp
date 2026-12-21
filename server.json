@@ -1,0 +1,42 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.ozzylac/icloud-mcp",
+  "title": "iCloud (self-hosted)",
+  "description": "Self-hosted iCloud calendar, mail and contacts for Claude, secured with OAuth + TOTP.",
+  "repository": {
+    "url": "https://github.com/ozzylac/icloud-mcp",
+    "source": "github"
+  },
+  "version": "1.0.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "icloud-remote-mcp",
+      "version": "1.0.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://localhost:{PORT}/mcp"
+      },
+      "packageArguments": [
+        { "type": "positional", "value": "serve" }
+      ],
+      "environmentVariables": [
+        { "name": "STATE_DIR", "description": "Directory holding the env file written by `icloud-remote-mcp setup` and the session store", "default": "/var/lib/icloud-mcp" },
+        { "name": "HOST", "description": "Address to listen on (keep 127.0.0.1 behind a reverse proxy)", "default": "127.0.0.1" },
+        { "name": "PORT", "description": "Port to listen on", "default": "8765" }
+      ]
+    },
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/ozzylac/icloud-mcp:1.0.0",
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://localhost:{PORT}/mcp"
+      },
+      "environmentVariables": [
+        { "name": "PORT", "description": "Port to listen on", "default": "8765" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,287 @@
+import hashlib
+import hmac
+import html
+import json
+import logging
+import os
+import secrets
+import threading
+import time
+from urllib.parse import urlencode
+
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, RedirectResponse, Response
+
+from urllib.parse import urlparse
+
+import pyotp
+
+from mcp.server.auth.provider import (
+    RegistrationError,
+    AccessToken,
+    AuthorizationCode,
+    AuthorizationParams,
+    RefreshToken,
+    TokenError,
+)
+from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+
+ACCESS_TTL = 3600
+REFRESH_TTL = 30 * 24 * 3600
+ALLOWED_REDIRECT_HOSTS = {"claude.ai", "claude.com"}
+LOCAL_HOSTS = {"localhost", "127.0.0.1"}
+MAX_FAILURES = 5
+LOCKOUT = 900
+CODE_TTL = 300
+PENDING_TTL = 600
+
+
+log = logging.getLogger("icloud-mcp.auth")
+
+
+def hash_password(pw: str) -> str:
+    salt = secrets.token_bytes(16)
+    d = hashlib.scrypt(pw.encode(), salt=salt, n=2**15, r=8, p=1, maxmem=64 * 1024 * 1024)
+    return f"scrypt${salt.hex()}${d.hex()}"
+
+
+def check_password(pw: str, stored: str) -> bool:
+    try:
+        _, salt, d = stored.split("$")
+        got = hashlib.scrypt(pw.encode(), salt=bytes.fromhex(salt), n=2**15, r=8, p=1, maxmem=64 * 1024 * 1024)
+        return hmac.compare_digest(got.hex(), d)
+    except Exception:
+        return False
+
+
+def _h(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+class FileOAuthProvider:
+    """Single-user OAuth server: sign-in with a password and a TOTP code."""
+
+    def __init__(self, path: str, password_hash: str, totp_secret: str, base_url: str, resource_url: str):
+        self.path = path
+        self.password_hash = password_hash
+        self.totp = pyotp.TOTP(totp_secret)
+        self.last_totp = ""
+        self.base_url = base_url.rstrip("/")
+        self.resource_url = resource_url
+        self.lock = threading.Lock()
+        self.pending: dict[str, tuple[float, str, AuthorizationParams]] = {}
+        self.data = self._empty()
+        self._mtime = None
+        self._reload_if_changed()
+
+    @staticmethod
+    def _empty():
+        return {"clients": {}, "codes": {}, "access": {}, "refresh": {}, "failures": []}
+
+    def _reload_if_changed(self):
+        """Pick up changes made outside the server, such as `revoke`, without a restart."""
+        try:
+            mtime = os.stat(self.path).st_mtime_ns
+        except FileNotFoundError:
+            mtime = None
+        if mtime == self._mtime:
+            return
+        data = self._empty()
+        if mtime is not None:
+            try:
+                with open(self.path) as f:
+                    data.update(json.load(f))
+            except (OSError, ValueError):
+                log.warning("could not read %s, starting with no sessions", self.path)
+        self.data, self._mtime = data, mtime
+
+    def _save(self):
+        now = time.time()
+        for kind in ("codes", "access", "refresh"):
+            self.data[kind] = {
+                k: v for k, v in self.data[kind].items() if (v.get("expires_at") or now + 1) > now
+            }
+        tmp = self.path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(self.data, f)
+        os.replace(tmp, self.path)
+        self._mtime = os.stat(self.path).st_mtime_ns
+
+    # --- clients (dynamic registration) ---
+    async def get_client(self, client_id: str):
+        with self.lock:
+            self._reload_if_changed()
+        c = self.data["clients"].get(client_id)
+        return OAuthClientInformationFull.model_validate(c) if c else None
+
+    async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        for uri in client_info.redirect_uris or []:
+            u = urlparse(str(uri))
+            ok = (u.scheme == "https" and u.hostname in ALLOWED_REDIRECT_HOSTS) or (
+                u.scheme == "http" and u.hostname in LOCAL_HOSTS
+            )
+            if not ok:
+                raise RegistrationError("invalid_redirect_uri", "redirect_uri not allowed")
+        if len(self.data["clients"]) >= 50:
+            raise RegistrationError("invalid_client_metadata", "too many registered clients")
+        with self.lock:
+            self.data["clients"][client_info.client_id] = client_info.model_dump(mode="json")
+            self._save()
+
+    # --- authorization: sign-in page ---
+    async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
+        now = time.time()
+        self.pending = {k: v for k, v in self.pending.items() if v[0] > now}
+        req = secrets.token_urlsafe(24)
+        self.pending[req] = (now + PENDING_TTL, client.client_id, params)
+        return f"{self.base_url}/login?{urlencode({'req': req})}"
+
+    def _login_page(self, req: str, client_name: str, error: str = "") -> HTMLResponse:
+        err = f'<p class="err">{html.escape(error)}</p>' if error else ""
+        body = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>iCloud MCP sign-in</title>
+<style>body{{font-family:system-ui,sans-serif;background:#f4f4f5;display:grid;place-items:center;min-height:100vh;margin:0}}
+form{{background:#fff;padding:2rem;border-radius:12px;box-shadow:0 2px 12px #0001;width:min(340px,90vw)}}
+h1{{font-size:1.2rem;margin:0 0 .5rem}}p{{color:#555;font-size:.9rem}}input,button{{width:100%;box-sizing:border-box;padding:.7rem;font-size:1rem;margin-top:.6rem;border-radius:8px}}
+input{{border:1px solid #ccc}}button{{background:#111;color:#fff;border:0;cursor:pointer}}.err{{color:#b91c1c}}</style></head>
+<body><form method="post" action="/login"><h1>Access to your iCloud</h1>
+<p><b>{html.escape(client_name)}</b> wants to access your calendar, mail, contacts and reminders.</p>{err}
+<input type="hidden" name="req" value="{html.escape(req)}">
+<input type="password" name="password" placeholder="Password" autocomplete="current-password" autofocus required>
+<input name="otp" placeholder="6-digit code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{{6}}" required>
+<button type="submit">Allow</button></form></body></html>"""
+        return HTMLResponse(body, headers={
+            "X-Frame-Options": "DENY",
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' http://localhost:* http://127.0.0.1:* https://claude.ai https://claude.com; frame-ancestors 'none'",
+            "Referrer-Policy": "no-referrer",
+        })
+
+    async def login_route(self, request: Request) -> Response:
+        if request.method == "GET":
+            req = request.query_params.get("req", "")
+            p = self.pending.get(req)
+            if not p:
+                return HTMLResponse("Request expired, start the sign-in again from Claude.", 400)
+            client = self.data["clients"].get(p[1], {})
+            return self._login_page(req, client.get("client_name") or "Claude")
+
+        form = await request.form()
+        req = str(form.get("req", ""))
+        p = self.pending.get(req)
+        if not p or p[0] < time.time():
+            return HTMLResponse("Request expired, start the sign-in again from Claude.", 400)
+        now = time.time()
+        with self.lock:
+            self.data["failures"] = [t for t in self.data["failures"] if t > now - LOCKOUT]
+            if len(self.data["failures"]) >= MAX_FAILURES:
+                return HTMLResponse("Too many failed attempts, try again in 15 minutes.", 429)
+        client = self.data["clients"].get(p[1], {})
+        otp = str(form.get("otp", "")).strip()
+        pw_ok = check_password(str(form.get("password", "")), self.password_hash)
+        otp_ok = otp != self.last_totp and self.totp.verify(otp, valid_window=1)
+        if not (pw_ok and otp_ok):
+            with self.lock:
+                self.data["failures"].append(now)
+                self._save()
+            log.warning("login refused from %s", request.headers.get("x-real-ip"))
+            return self._login_page(req, client.get("client_name") or "Claude", "Wrong password or code.")
+        self.last_totp = otp
+        log.warning("login accepted for client %s from %s", p[1], request.headers.get("x-real-ip"))
+        del self.pending[req]
+        params = p[2]
+        code = secrets.token_urlsafe(32)
+        with self.lock:
+            self.data["codes"][_h(code)] = AuthorizationCode(
+                code=code,
+                scopes=params.scopes or [],
+                expires_at=now + CODE_TTL,
+                client_id=p[1],
+                code_challenge=params.code_challenge,
+                redirect_uri=params.redirect_uri,
+                redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
+                resource=params.resource,
+                subject="owner",
+            ).model_dump(mode="json")
+            self._save()
+        q = {"code": code}
+        if params.state:
+            q["state"] = params.state
+        sep = "&" if "?" in str(params.redirect_uri) else "?"
+        return RedirectResponse(f"{params.redirect_uri}{sep}{urlencode(q)}", status_code=302)
+
+    # --- codes and tokens ---
+    async def load_authorization_code(self, client, authorization_code: str):
+        with self.lock:
+            self._reload_if_changed()
+        c = self.data["codes"].get(_h(authorization_code))
+        if not c or c["client_id"] != client.client_id or c["expires_at"] < time.time():
+            return None
+        return AuthorizationCode.model_validate(c)
+
+    def _issue(self, client_id: str, scopes: list[str], resource, subject) -> OAuthToken:
+        now = int(time.time())
+        access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        base = {"client_id": client_id, "scopes": scopes, "resource": resource, "subject": subject}
+        self.data["access"][_h(access)] = {**base, "token": "", "expires_at": now + ACCESS_TTL, "refresh": _h(refresh)}
+        self.data["refresh"][_h(refresh)] = {**base, "token": "", "expires_at": now + REFRESH_TTL}
+        self._save()
+        return OAuthToken(
+            access_token=access,
+            token_type="Bearer",
+            expires_in=ACCESS_TTL,
+            refresh_token=refresh,
+            scope=" ".join(scopes) or None,
+        )
+
+    async def exchange_authorization_code(self, client, authorization_code: AuthorizationCode) -> OAuthToken:
+        with self.lock:
+            if self.data["codes"].pop(_h(authorization_code.code), None) is None:
+                raise TokenError("invalid_grant", "code already used")
+            return self._issue(client.client_id, authorization_code.scopes, authorization_code.resource, "owner")
+
+    async def load_refresh_token(self, client, refresh_token: str):
+        with self.lock:
+            self._reload_if_changed()
+        r = self.data["refresh"].get(_h(refresh_token))
+        if not r or r["client_id"] != client.client_id or r["expires_at"] < time.time():
+            return None
+        return RefreshToken.model_validate({**r, "token": refresh_token})
+
+    async def exchange_refresh_token(self, client, refresh_token: RefreshToken, scopes: list[str]) -> OAuthToken:
+        with self.lock:
+            if self.data["refresh"].pop(_h(refresh_token.token), None) is None:
+                raise TokenError("invalid_grant", "invalid refresh token")
+            self.data["access"] = {
+                k: v for k, v in self.data["access"].items() if v.get("refresh") != _h(refresh_token.token)
+            }
+            return self._issue(client.client_id, scopes or refresh_token.scopes, refresh_token.resource, "owner")
+
+    async def load_access_token(self, token: str):
+        with self.lock:
+            self._reload_if_changed()
+        a = self.data["access"].get(_h(token))
+        if not a or a["expires_at"] < time.time():
+            return None
+        return AccessToken(
+            token=token,
+            client_id=a["client_id"],
+            scopes=a["scopes"],
+            expires_at=a["expires_at"],
+            resource=a.get("resource"),
+            subject=a.get("subject"),
+        )
+
+    async def revoke_token(self, token) -> None:
+        with self.lock:
+            h = _h(token.token)
+            a = self.data["access"].pop(h, None)
+            if a:
+                self.data["refresh"].pop(a.get("refresh"), None)
+            if self.data["refresh"].pop(h, None) is not None:
+                self.data["access"] = {k: v for k, v in self.data["access"].items() if v.get("refresh") != h}
+            self._save()
+
+    async def exchange_identity_assertion(self, client, params) -> OAuthToken:
+        raise TokenError("unsupported_grant_type", "not supported")
