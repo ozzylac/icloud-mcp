@@ -34,6 +34,9 @@ dependencies = [
     "qrcode>=8",
 ]
 
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
 [project.urls]
 Homepage = "https://github.com/ozzylac/icloud-mcp"
 Repository = "https://github.com/ozzylac/icloud-mcp"

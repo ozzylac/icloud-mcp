@@ -26,6 +26,10 @@ jobs:
           icloud-remote-mcp --version
           icloud-remote-mcp --help
           python -c "import icloud_remote_mcp.oauth_store, icloud_remote_mcp.cli"
+      - name: Run tests
+        run: |
+          python -m pip install pytest
+          python -m pytest -q
       - name: Check versions match
         run: |
           python - <<'PY'
