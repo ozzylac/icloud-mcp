@@ -185,6 +185,24 @@ def _parse_dt(s: str, all_day: bool = False):
     return d if d.tzinfo else d.replace(tzinfo=TZ)
 
 
+def _mail_uid(uid: str) -> str:
+    """IMAP UIDs are positive integers. Reject anything else: a raw uid reaches imaplib unescaped,
+    so a value with CR/LF would inject IMAP commands (e.g. from a malicious email steering a tool call)."""
+    uid = str(uid).strip()
+    if not uid.isdigit():
+        raise UserError(f"invalid email uid {uid!r}: it must be the numeric uid from search_mail")
+    return uid
+
+
+def _cal_uid(uid: str) -> str:
+    """CalDAV uids may become part of a request URL. Reject control characters and path separators
+    so a uid cannot cause request splitting or path traversal."""
+    uid = str(uid)
+    if not uid or len(uid) > 255 or any(c in uid for c in "\r\n\t\x00/\\") or any(ord(c) < 0x20 for c in uid):
+        raise UserError("invalid event/reminder uid")
+    return uid
+
+
 def _fmt(v):
     if v is None:
         return None
@@ -208,6 +226,7 @@ def _event_dict(obj, comp, cal_name):
 
 
 def _find_by_uid(uid: str, kind: str):
+    uid = _cal_uid(uid)
     cls = caldav.Event if kind == "VEVENT" else caldav.Todo
     hit = _uid_index.get(uid)
     if hit:
@@ -652,6 +671,7 @@ def _text_of(msg) -> str:
 
 
 def _fetch(m, uid: str):
+    uid = _mail_uid(uid)
     _, resp = m.uid("FETCH", uid, "(BODY.PEEK[])")
     raw = next((p[1] for p in resp if isinstance(p, tuple)), None)
     if raw is None:
@@ -663,6 +683,7 @@ def _fetch(m, uid: str):
 def read_mail(uid: str, mailbox: str = "INBOX", mark_read: bool = False) -> dict:
     """Read a full email (text, list of attachments). Does not mark it as read by default."""
     with _imap_pool.conn() as m:
+        uid = _mail_uid(uid)
         _select(m, mailbox, readonly=not mark_read)
         msg = _fetch(m, uid)
         if mark_read:
@@ -687,6 +708,7 @@ def read_mail(uid: str, mailbox: str = "INBOX", mark_read: bool = False) -> dict
 @mcp.tool(annotations=WRITE)
 def flag_mail(uid: str, mailbox: str = "INBOX", read: bool | None = None, flagged: bool | None = None) -> str:
     """Mark an email as read/unread and/or flagged/unflagged."""
+    uid = _mail_uid(uid)
     with _imap_pool.conn() as m:
         _select(m, mailbox, readonly=False)
         if read is not None:
@@ -700,6 +722,7 @@ def flag_mail(uid: str, mailbox: str = "INBOX", read: bool | None = None, flagge
 @mcp.tool(annotations=DESTRUCTIVE)
 def move_mail(uid: str, to_mailbox: str, mailbox: str = "INBOX") -> str:
     """Move an email to another mailbox (e.g. Archive, or Deleted Messages for the trash)."""
+    uid = _mail_uid(uid)
     with _imap_pool.conn() as m:
         _select(m, mailbox, readonly=False)
         typ, _ = m.uid("MOVE", uid, _q(to_mailbox))
@@ -724,6 +747,8 @@ def send_mail(
     reply_to_uid: uid of the email being answered (adds the reply headers)."""
     rcpt = [x for _, x in getaddresses(to) if "@" in x]
     ccs = [x for _, x in getaddresses(cc or []) if "@" in x]
+    if any(any(c in a for c in "\r\n") or " " in a for a in rcpt + ccs):
+        raise UserError("invalid recipient address")
     if not rcpt:
         raise UserError("no valid recipient")
     if len(rcpt) + len(ccs) > 20:

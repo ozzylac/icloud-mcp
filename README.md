@@ -46,6 +46,8 @@ An app-specific password opens your whole iCloud, so the server is locked down:
 - **MCP annotations**: sending, moving and deleting are marked destructive, so the client asks for confirmation.
 - **Mail content flagged as untrusted** to Claude, against prompt injection.
 - **Audit log** of every login and every write in `journalctl -u icloud-mcp`.
+- **Input validation against injection**: email uids must be numeric (no IMAP command injection, even from a tool call steered by email content), event/reminder uids reject path separators and control characters, mailbox names are IMAP-UTF-7 encoded, and recipient addresses reject newlines (no header injection).
+- **Open registration is bounded**: duplicate client registrations are collapsed and the client table is capped, so a flood of registrations cannot crowd out a real client. Failed sign-ins are rate-limited per source IP.
 
 Tip: in your client, keep `send_mail`, `move_mail`, `update_event` and `delete_event` on "ask before running" (claude.ai: "Ask every time").
 

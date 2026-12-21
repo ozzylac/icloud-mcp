@@ -75,6 +75,8 @@ def _form_action_source(uri: str) -> str:
     return f"{u.scheme}:"
 MAX_FAILURES = 5
 LOCKOUT = 900
+MAX_CLIENTS = 100
+MAX_PENDING = 200
 CODE_TTL = 300
 PENDING_TTL = 600
 
@@ -120,6 +122,12 @@ class FileOAuthProvider:
     @staticmethod
     def _empty():
         return {"clients": {}, "codes": {}, "access": {}, "refresh": {}, "failures": []}
+
+    def _failures(self) -> list:
+        out = []
+        for f in self.data.get("failures", []):
+            out.append(tuple(f) if isinstance(f, (list, tuple)) else (f, "?"))
+        return out
 
     def _static_tokens(self) -> dict:
         """Long-lived tokens made with `icloud-remote-mcp token add`, for clients without OAuth."""
@@ -169,6 +177,23 @@ class FileOAuthProvider:
         os.replace(tmp, self.path)
         self._mtime = os.stat(self.path).st_mtime_ns
 
+    def _active_client_ids(self) -> set[str]:
+        ids = set()
+        for store in ("access", "refresh"):
+            for v in self.data[store].values():
+                ids.add(v.get("client_id"))
+        return ids
+
+    def _evict_client(self) -> None:
+        """Make room when the client table is full: drop the first client with no live token."""
+        active = self._active_client_ids()
+        for cid in list(self.data["clients"]):
+            if cid not in active:
+                self.data["clients"].pop(cid, None)
+                return
+        # Everyone has a token: drop the oldest entry.
+        self.data["clients"].pop(next(iter(self.data["clients"])), None)
+
     # --- clients (dynamic registration) ---
     async def get_client(self, client_id: str):
         with self.lock:
@@ -185,10 +210,18 @@ class FileOAuthProvider:
                     "this app is not allowed on this server; its owner can allow it with ALLOWED_CLIENTS "
                     "(or REDIRECT_HOSTS / REDIRECT_SCHEMES)",
                 )
-        if len(self.data["clients"]) >= 50:
-            raise RegistrationError("invalid_client_metadata", "too many registered clients")
         with self.lock:
-            self.data["clients"][client_info.client_id] = client_info.model_dump(mode="json")
+            self._reload_if_changed()
+            new = client_info.model_dump(mode="json")
+            # Drop an existing identical registration (same name + redirect URIs) to avoid pile-up.
+            same = [cid for cid, c in self.data["clients"].items()
+                    if c.get("client_name") == new.get("client_name")
+                    and c.get("redirect_uris") == new.get("redirect_uris")]
+            for cid in same:
+                self.data["clients"].pop(cid, None)
+            if len(self.data["clients"]) >= MAX_CLIENTS:
+                self._evict_client()
+            self.data["clients"][client_info.client_id] = new
             self._save()
 
     # --- authorization: sign-in page ---
@@ -198,6 +231,9 @@ class FileOAuthProvider:
             raise AuthorizeError("unauthorized_client", "this app is not allowed on this server")
         now = time.time()
         self.pending = {k: v for k, v in self.pending.items() if v[0] > now}
+        if len(self.pending) >= MAX_PENDING:
+            for k in list(self.pending)[: len(self.pending) - MAX_PENDING + 1]:
+                self.pending.pop(k, None)
         req = secrets.token_urlsafe(24)
         self.pending[req] = (now + PENDING_TTL, client.client_id, params)
         return f"{self.base_url}/login?{urlencode({'req': req})}"
@@ -242,9 +278,10 @@ input{{border:1px solid #ccc}}button{{background:#111;color:#fff;border:0;cursor
         if not p or p[0] < time.time():
             return HTMLResponse("Request expired, start the sign-in again from your app.", 400)
         now = time.time()
+        ip = (request.headers.get("x-real-ip") or request.client.host if request.client else "?") or "?"
         with self.lock:
-            self.data["failures"] = [t for t in self.data["failures"] if t > now - LOCKOUT]
-            if len(self.data["failures"]) >= MAX_FAILURES:
+            self.data["failures"] = [(t, a) for (t, a) in self._failures() if t > now - LOCKOUT]
+            if sum(1 for t, a in self.data["failures"] if a == ip) >= MAX_FAILURES:
                 return HTMLResponse("Too many failed attempts, try again in 15 minutes.", 429)
         client = self.data["clients"].get(p[1], {})
         otp = str(form.get("otp", "")).strip()
@@ -252,7 +289,7 @@ input{{border:1px solid #ccc}}button{{background:#111;color:#fff;border:0;cursor
         otp_ok = otp != self.last_totp and self.totp.verify(otp, valid_window=1)
         if not (pw_ok and otp_ok):
             with self.lock:
-                self.data["failures"].append(now)
+                self.data["failures"].append([now, ip])
                 self._save()
             log.warning("login refused from %s", request.headers.get("x-real-ip"))
             return self._login_page(
