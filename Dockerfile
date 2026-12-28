@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 LABEL io.modelcontextprotocol.server.name="io.github.ozzylac/icloud-mcp" \
       org.opencontainers.image.title="icloud-mcp" \
